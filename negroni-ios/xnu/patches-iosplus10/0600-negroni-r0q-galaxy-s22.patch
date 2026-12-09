@@ -6,6 +6,108 @@ Subject: [PATCH] negroni: Galaxy S22 (r0q) support on the iOS 16 userland
 - SwapEnd: accept the iOS 16 0x46c record (0500 required the iOS 18 0x514 one)
 - IOSurface lock result: iOS 18 layout only with negroniarm64e=1, else the iOS 16 layout
 ---
+diff --git a/bsd/dev/negroni_gpu_blit.c b/bsd/dev/negroni_gpu_blit.c
+--- a/bsd/dev/negroni_gpu_blit.c
++++ b/bsd/dev/negroni_gpu_blit.c
+@@ -203,4 +203,73 @@
+ 	return blits != 0 && b.n <= b.max ? b.n : 0;
+ }
+ 
++uint32_t
++negroni_gpu_scale_ib(const struct negroni_gpu_scale *c, uint32_t *words, uint32_t max_words)
++{
++	struct ib b = { .w = words, .n = 0, .max = max_words };
++
++	if (c->sw == 0 || c->sh == 0 || c->dw == 0 || c->dh == 0 || (c->src & 63) || (c->dst & 63) ||
++	    (c->src_pitch & 127) || (c->dst_pitch & 63) || c->src_pitch == 0 || c->dst_pitch == 0 ||
++	    c->src_pitch >= (1u << 21) || c->dst_pitch / 64 > 0xffffu || c->src_w > MAX_2D || c->src_h > MAX_2D ||
++	    (uint64_t)c->src_w * 4 > c->src_pitch || (uint64_t)c->sx + c->sw > c->src_w ||
++	    (uint64_t)c->sy + c->sh > c->src_h || (uint64_t)c->dx + c->dw > c->dst_pitch / 4 ||
++	    (uint64_t)c->dx + c->dw > MAX_2D || (uint64_t)c->dy + c->dh > MAX_2D) {
++		return 0;
++	}
++	/* emit_setup, as negroni_gpu_copy_ib */
++	event(&b, EV_CCU_CLEAN_COLOR);
++	event(&b, EV_CCU_CLEAN_DEPTH);
++	event(&b, EV_CCU_INVALIDATE_COLOR);
++	event(&b, EV_CCU_INVALIDATE_DEPTH);
++	event(&b, EV_CACHE_INVALIDATE7);
++	put(&b, pkt7(CP_WAIT_FOR_IDLE, 0));
++	reg(&b, RB_CCU_CNTL2, CCU_CNTL2_A730_SYSMEM);
++	reg(&b, RB_WINDOW_OFFSET, 0);
++	reg(&b, RB_WINDOW_OFFSET2, 0);
++	reg(&b, SP_WINDOW_OFFSET, 0);
++	reg(&b, SP_TP_WINDOW_OFFSET, 0);
++	reg(&b, SP_PS_2D_WINDOW_OFFSET, 0);
++	reg(&b, RB_2D_BLIT_CNTL, BLIT_CNTL_COPY);
++	reg(&b, GRAS_2D_BLIT_CNTL, BLIT_CNTL_COPY);
++	reg(&b, TPL1_2D_SRC_CNTL, TEX_2D << 29);
++	reg(&b, SP_2D_DST_FORMAT, DST_FORMAT_8888);
++	reg(&b, RB_2D_UNKNOWN_8C01, 0);
++	/* tu6_blit_image (r2d): source rectangle (inclusive), destination rectangle (inclusive) */
++	put(&b, pkt4(GRAS_2D_SRC_TL_X, 6));
++	put(&b, c->sx << 8);
++	put(&b, (c->sx + c->sw - 1) << 8);
++	put(&b, c->sy << 8);
++	put(&b, (c->sy + c->sh - 1) << 8);
++	put(&b, c->dx | c->dy << 16);
++	put(&b, (c->dx + c->dw - 1) | (c->dy + c->dh - 1) << 16);
++	/* r2d_src: the whole source image, FILTER (bit 16) for bilinear */
++	put(&b, pkt4(SP_PS_2D_SRC_INFO, 5));
++	put(&b, SURF_INFO_BGRA | SRC_INFO_UNK20_UNK22 | (c->filter ? 1u << 16 : 0));
++	put(&b, c->src_w | c->src_h << 15);
++	put(&b, (uint32_t)c->src);
++	put(&b, (uint32_t)(c->src >> 32));
++	put(&b, c->src_pitch << 3);
++	put(&b, pkt4(SP_PS_2D_SRC_FLAGS, 3));
++	put(&b, 0);
++	put(&b, 0);
++	put(&b, 0);
++	put(&b, pkt4(RB_2D_DST_INFO, 4));
++	put(&b, SURF_INFO_BGRA);
++	put(&b, (uint32_t)c->dst);
++	put(&b, (uint32_t)(c->dst >> 32));
++	put(&b, c->dst_pitch >> 6);
++	put(&b, pkt4(RB_2D_DST_FLAGS, 3));
++	put(&b, 0);
++	put(&b, 0);
++	put(&b, 0);
++	put(&b, pkt7(CP_WAIT_FOR_IDLE, 0));
++	put(&b, pkt7(CP_BLIT, 1));
++	put(&b, BLIT_OP_SCALE);
++	put(&b, pkt7(CP_WAIT_FOR_IDLE, 0));
++	event(&b, EV_CCU_CLEAN_COLOR);
++	event(&b, EV_CACHE_CLEAN);
++	put(&b, pkt7(CP_WAIT_FOR_IDLE, 0));
++	return b.n <= b.max ? b.n : 0;
++}
++
+ #endif /* !KERNEL || ARM64_BOARD_CONFIG_NEGRONI */
+diff --git a/bsd/dev/negroni_gpu_blit.h b/bsd/dev/negroni_gpu_blit.h
+--- a/bsd/dev/negroni_gpu_blit.h
++++ b/bsd/dev/negroni_gpu_blit.h
+@@ -36,6 +36,21 @@
+  */
+ uint32_t negroni_gpu_copy_ib(const struct negroni_gpu_copy *c, uint32_t *ib, uint32_t max_words);
+ 
++/*
++ * 0600: scale the sw x sh rectangle at (sx, sy) of the source onto dw x dh at (dx, dy) of the
++ * destination, bilinear (filter 1) or nearest (0), BGRA8. Source: 64-byte aligned, pitch a multiple of
++ * 128 (A7XX 2D texture); destination: 64-byte aligned, pitch a multiple of 64. One blit; 0 when the
++ * scale cannot be expressed.
++ */
++struct negroni_gpu_scale {
++	uint64_t src;
++	uint32_t src_pitch, src_w, src_h;      /* the source image (its size bounds the rectangle) */
++	uint64_t dst;
++	uint32_t dst_pitch;
++	uint32_t sx, sy, sw, sh, dx, dy, dw, dh, filter;
++};
++uint32_t negroni_gpu_scale_ib(const struct negroni_gpu_scale *c, uint32_t *ib, uint32_t max_words);
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/bsd/dev/negroni_keys.c b/bsd/dev/negroni_keys.c
 --- a/bsd/dev/negroni_keys.c
 +++ b/bsd/dev/negroni_keys.c
@@ -391,29 +493,35 @@ new file mode 100644
 diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniFramebuffer.cpp
 --- a/iokit/Kernel/arm/NegroniFramebuffer.cpp
 +++ b/iokit/Kernel/arm/NegroniFramebuffer.cpp
-@@ -617,6 +617,7 @@
+@@ -617,6 +617,9 @@
  	uint32_t      fWidth, fHeight, fRowBytes;
  	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
  	int32_t       fOffX, fOffY;             /* logical origin of the panel */
 +	bool          fFit;                     /* 0600: negronifb_fit=1, the display scaled onto the whole panel */
++	bool          fScaleGPU;                /* 0600: the fit scale by the GPU 2D engine (negronifb_fitgpu, default 1) */
++	uint64_t      fScaledFrames;            /* 0600: frames the GPU scaled */
  	uintptr_t     fPixels;          /* kernel mapping of the panel memory (0269: of the buffer present() writes) */
  	IOMemoryMap  *fMap;
  	NegroniSurface *fSurface;         /* the panel memory as an IOSurface */
-@@ -959,6 +960,13 @@
+@@ -959,6 +962,17 @@
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
 +	int fit = 0;
 +	PE_parse_boot_argn("negronifb_fit", &fit, sizeof(fit));
 +	fFit = fit != 0 && (fLogicalW != fWidth || fLogicalH != fHeight);
++	int fitgpu = 1;
++	PE_parse_boot_argn("negronifb_fitgpu", &fitgpu, sizeof(fitgpu));
++	fScaleGPU = fitgpu != 0;
++	fScaledFrames = 0;
 +	if (fFit) {
-+		IOLog("NEGRONI FB: 0600 fit: the %ux%u display scaled onto the whole %ux%u panel (CPU composition)\n",
++		IOLog("NEGRONI FB: 0600 fit: the %ux%u display scaled onto the whole %ux%u panel (GPU 2D scale, bilinear; CPU composition for several layers)\n",
 +		    fLogicalW, fLogicalH, fWidth, fHeight);
 +	}
  	/* negronifb_shift=N: move the picture N panel pixels down, so the status bar (the clock in
  	 * the top-left ear) clears the punch-hole camera; the bottom rows are cut instead. */
  	int shift = 0;
-@@ -2943,7 +2951,7 @@
+@@ -2943,7 +2957,7 @@
  		}
  		n++;
  	}
@@ -422,7 +530,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  }
  
  /* 0398: one line per layer configuration the composition cannot take (8 at most) */
-@@ -3168,8 +3176,20 @@
+@@ -3168,8 +3182,20 @@
  		l->sy = (uint32_t)sy;
  		l->layer = layer;
  		l->base = k + s->offset + (uintptr_t)sy * s->bytesPerRow + (uintptr_t)sx * 4;
@@ -445,7 +553,72 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		l->x0 = l->px < 0 ? 0 : l->px;
  		l->y0 = l->py < 0 ? 0 : l->py;
  		l->x1 = l->px + bw > (int32_t)fWidth ? (int32_t)fWidth : l->px + bw;
-@@ -4535,8 +4555,15 @@
+@@ -3329,15 +3355,62 @@
+ 	}
+ 
+ 	/* 0398: several layers: composed row by row (every panel row written, the clock band shifted on the way) */
++	/*
++	 * 0600: negronifb_fit, one full-screen layer the GPU wrote (its swap-time fence done, no newer GPU work on it):
++	 * scaled onto the whole panel by the 2D engine (NegroniGPUPresentScaled), no CPU pass. Anything else (several
++	 * layers, a CPU-drawn layer, the GPU busy with two presents): the CPU composition below, as before.
++	 */
++	uint32_t scaledFence = 0;
++	for (uint32_t layer = 0; fFit && oneLayer && gpuReady && fScaleGPU && layer < NEGRONI_FB_LAYERS; layer++) {
++		const uint8_t *sa = rec + 0x64 + 16 * layer;
++		const uint8_t *sb = rec + 0xc4 + 16 * layer;
++		NegroniSurface *s = held[layer];
++		uint32_t written = fences[layer];
++		if (!(mask & (1u << layer))) {
++			continue;
++		}
++		int32_t ssx = (int32_t)get32(sa, 0), ssy = (int32_t)get32(sa, 4);
++		int32_t ssw = (int32_t)get32(sa, 8), ssh = (int32_t)get32(sa, 12);
++		int32_t sdx = (int32_t)get32(sb, 0), sdy = (int32_t)get32(sb, 4);
++		int32_t sdw = (int32_t)get32(sb, 8), sdh = (int32_t)get32(sb, 12);
++		if (s == NULL || s == fSurface || get32(rec, 0x54 + 4 * layer) != s->id) {
++			break;
++		}
++		if (ssw <= 0 || ssh <= 0) {
++			ssx = ssy = 0;
++			ssw = (int32_t)s->width;
++			ssh = (int32_t)s->height;
++		}
++		if (sdw <= 0 || sdh <= 0) {
++			sdw = (int32_t)s->width;
++			sdh = (int32_t)s->height;
++		}
++		if (sdx != 0 || sdy != 0 || sdw != (int32_t)fLogicalW || sdh != (int32_t)fLogicalH || ssx < 0 || ssy < 0 ||
++		    written == 0 || !NegroniGPUFenceDone(written) ||
++		    (s->gpuFence != written && !NegroniGPUFenceDone(s->gpuFence))) {
++			break;
++		}
++		scaledFence = NegroniGPUPresentScaled(s, fDrawPhys, fRowBytes, fWidth, fHeight, (uint32_t)ssx, (uint32_t)ssy,
++		    (uint32_t)ssw, (uint32_t)ssh);
++		if (scaledFence != 0 && fScaledFrames++ == 0) {
++			IOLog("NEGRONI FB: 0600 fit: first frame scaled by the GPU (surface %u %dx%d -> %ux%u, fence %u)\n",
++			    s->id, ssw, ssh, fWidth, fHeight, scaledFence);
++		}
++		break;
++	}
++	if (scaledFence != 0) {
++		topRedrawn = true;
++		fence = scaledFence;   /* the surface stays held until the scale is done, as for a GPU copy */
++	}
+ 	uint32_t composedFence = 0;
+-	const bool composed = composeFrame(rec) &&
++	const bool composed = scaledFence == 0 && composeFrame(rec) &&
+ 	    compose(rec, fences, held, shiftPx < half ? shiftPx : 0, &shiftedInCopy, &composedFence);
+ 	if (composed) {
+ 		topRedrawn = true;
+ 		cpuCopied = true;
+ 		fence = composedFence;  /* the GPU row copies: the surfaces stay held and the buffer flips after it */
+ 	}
+-	for (uint32_t layer = 0; !composed && layer < NEGRONI_FB_LAYERS; layer++) {
++	for (uint32_t layer = 0; !composed && scaledFence == 0 && layer < NEGRONI_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+ 		const uint8_t *b = rec + 0xc4 + 16 * layer;
+@@ -4535,8 +4608,15 @@
  		 * Without this every swap looked empty (mask 0): backboardd presented 5000 frames and the panel stayed black.
  		 */
  		const uint8_t *in = (const uint8_t *)args->structureInput;
@@ -462,6 +635,183 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  			break;
  		}
  		bzero(rec, sizeof(rec));
+diff --git a/iokit/Kernel/arm/NegroniGPU.cpp b/iokit/Kernel/arm/NegroniGPU.cpp
+--- a/iokit/Kernel/arm/NegroniGPU.cpp
++++ b/iokit/Kernel/arm/NegroniGPU.cpp
+@@ -2235,6 +2235,154 @@
+ }
+ 
+ /*
++ * 0600: the fit scale on the GPU (NegroniGPU.h). The scratch image (pw x rows, pitch rounded up to 64 bytes)
++ * is allocated and mapped once, like the panel mappings, and kept; the two command buffers of the present
++ * are shared (an IB holds the scale and the copy: < 2 * NEGRONI_GPU_COPY_WORDS words).
++ */
++static IOBufferMemoryDescriptor * gScaleMD;
++static uint64_t gScaleAddress, gScaleBytes;
++static uint32_t gScalePitch, gScaleW, gScaleH, gScaleLogged;
++
++uint32_t
++NegroniGPUPresentScaled(NegroniSurface * s, uint64_t panelPhys, uint32_t pitch, uint32_t pw, uint32_t rows,
++    uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh)
++{
++	uint32_t count = 0, fence = 0, slot = 0, ib, pm, part;
++	uint64_t source, panelAddress = 0, panelBytes = ((uint64_t)pitch * rows + GPU_PAGE - 1) & ~(GPU_PAGE - 1);
++	uint32_t spitch = (pw * 4 + 63) & ~63u;
++	const char * why = NULL;
++
++	if (!NegroniGPUPresentReady() || s == NULL || s->memory == NULL || s->bytesPerElement != 4 ||
++	    s->elementWidth != 1 || s->elementHeight != 1 || (s->offset & 63) || (s->bytesPerRow & 127) ||
++	    (panelPhys & (GPU_PAGE - 1)) || pw == 0 || rows == 0 || (uint64_t)pw * 4 > pitch || sw == 0 || sh == 0 ||
++	    (uint64_t)sx + sw > s->width || (uint64_t)sy + sh > s->height ||
++	    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow > s->memory->getLength() ||
++	    2 * NEGRONI_GPU_COPY_WORDS * 4 > PAGE_SIZE) {
++		return 0;
++	}
++	IOLockLock(gGPULock);
++	if (gGPUStopped) {
++		goto out;
++	}
++	for (pm = 0; pm < NEGRONI_GPU_PANEL_MAPS && panelAddress == 0; pm++) {
++		if (gPanelAddress[pm] != 0 && gPanelPhys[pm] == panelPhys && gPanelBytes[pm] == panelBytes) {
++			panelAddress = gPanelAddress[pm];
++		}
++	}
++	for (pm = 0; pm < NEGRONI_GPU_PANEL_MAPS && panelAddress == 0; pm++) {
++		if (gPanelAddress[pm] == 0) {
++			panelAddress = presentMap(NULL, panelPhys, panelBytes, false);
++			IOLog("RedwoodGPU: panel memory 0x%llx (%llu bytes) at GPU address 0x%llx (map %u, 0600 scale)\n",
++			    panelPhys, panelBytes, panelAddress, pm);
++			if (panelAddress == 0) {
++				why = "the panel memory cannot be mapped";
++				goto out;
++			}
++			gPanelAddress[pm] = panelAddress;
++			gPanelPhys[pm] = panelPhys;
++			gPanelBytes[pm] = panelBytes;
++		}
++	}
++	if (panelAddress == 0) {
++		why = "more panel buffers than GPU mappings";
++		goto out;
++	}
++	if (gScaleMD == NULL || gScalePitch != spitch || gScaleW != pw || gScaleH != rows) {
++		uint64_t bytes = ((uint64_t)spitch * rows + PAGE_SIZE - 1) & ~(uint64_t)PAGE_MASK;
++		if (gScaleMD != NULL) {
++			if (!negroni_gpu_done(gPresentIBFence[0]) || !negroni_gpu_done(gPresentIBFence[1])) {
++				goto out;                       /* a copy may still read the old scratch image */
++			}
++			presentUnmap(gScaleAddress, gScaleBytes);
++			OSSafeReleaseNULL(gScaleMD);
++			gScaleAddress = 0;
++		}
++		if (bytes > GPU_BUFFER_MAX) {
++			why = "scratch image too large";
++			goto out;
++		}
++		gScaleMD = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, PAGE_SIZE);
++		gScaleAddress = gScaleMD != NULL ? presentMap(gScaleMD, 0, bytes, false) : 0;
++		if (gScaleAddress == 0) {
++			OSSafeReleaseNULL(gScaleMD);
++			why = "no scratch image for the scale";
++			goto out;
++		}
++		/* the zeroed pages out of the CPU caches: a dirty line evicted later would overwrite GPU pixels */
++		flush_dcache64((addr64_t)(uintptr_t)gScaleMD->getBytesNoCopy(), (unsigned)bytes, FALSE);
++		gScaleBytes = bytes;
++		gScalePitch = spitch;
++		gScaleW = pw;
++		gScaleH = rows;
++		IOLog("RedwoodGPU: 0600 fit scale on the GPU: scratch %ux%u pitch %u (%llu bytes) at GPU address 0x%llx\n",
++		    pw, rows, spitch, bytes, gScaleAddress);
++	}
++	for (ib = 0; ib < 2; ib++) {
++		if (gPresentIB[ib] == NULL) {
++			IOBufferMemoryDescriptor * md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++			    kIODirectionInOut, PAGE_SIZE, PAGE_SIZE);
++			uint64_t address = md != NULL ? presentMap(md, 0, PAGE_SIZE, true) : 0;
++			if (address == 0) {
++				OSSafeReleaseNULL(md);
++				why = "no command buffer";
++				goto out;
++			}
++			gPresentIB[ib] = md;
++			gPresentIBAddress[ib] = address;
++		}
++	}
++	ib = gPresentIBNext;
++	if (!negroni_gpu_done(gPresentIBFence[ib])) {
++		goto out;                       /* two copies still queued: this frame goes the CPU way */
++	}
++	source = presentSurface(s, &slot);
++	if (source == 0) {
++		goto out;
++	}
++	{
++		struct negroni_gpu_scale scale = {
++			.src = source + s->offset, .src_pitch = s->bytesPerRow, .src_w = s->width, .src_h = s->height,
++			.dst = gScaleAddress, .dst_pitch = gScalePitch,
++			.sx = sx, .sy = sy, .sw = sw, .sh = sh, .dx = 0, .dy = 0, .dw = pw, .dh = rows, .filter = 1,
++		};
++		struct negroni_gpu_copy copy = {
++			.src = gScaleAddress, .src_pitch = gScalePitch,
++			.dst = panelAddress, .dst_pitch = pitch,
++			.sx = 0, .sy = 0, .dx = 0, .dy = 0, .w = pw, .h = rows,
++		};
++		uint32_t * w = (uint32_t *)gPresentIB[ib]->getBytesNoCopy();
++		count = negroni_gpu_scale_ib(&scale, w, NEGRONI_GPU_COPY_WORDS);
++		part = count != 0 ? negroni_gpu_copy_ib(&copy, w + count, NEGRONI_GPU_COPY_WORDS) : 0;
++		count = part != 0 ? count + part : 0;
++	}
++	if (count == 0) {
++		why = "the scale cannot be put to the 2D engine";
++		goto out;
++	}
++	flush_dcache64((addr64_t)(uintptr_t)gPresentIB[ib]->getBytesNoCopy(), count * 4, FALSE);
++	fence = negroni_gpu_submit(&gPresentIBAddress[ib], &count, 1);
++	if (fence == 0) {
++		(void)recoverLocked("the ring stays full (present scale)");
++		goto out;
++	}
++	gPresentIBFence[ib] = fence;
++	gPresentIBNext = ib ^ 1;
++	gPresentMaps[slot].fence = fence;
++	if (gScaleLogged < 4) {
++		gScaleLogged++;
++		IOLog("RedwoodGPU: present %u: surface %u (fence %u) %ux%u at %u,%u scaled onto %ux%u, %u words\n", fence,
++		    s->id, s->gpuFence, sw, sh, sx, sy, pw, rows, count);
++	}
++out:
++	IOLockUnlock(gGPULock);
++	if (why != NULL && gScaleLogged < 8) {
++		gScaleLogged++;
++		IOLog("RedwoodGPU: 0600 scaled present of surface %u: %s\n", s->id, why);
++	}
++	return fence;
++}
++
++/*
+  * 0287, gGPULock held: recoveries since the last check that cut off this client's work (its newest
+  * submission before the recovery was at or after the recovery's first failed fence).
+  */
+diff --git a/iokit/Kernel/arm/NegroniGPU.h b/iokit/Kernel/arm/NegroniGPU.h
+--- a/iokit/Kernel/arm/NegroniGPU.h
++++ b/iokit/Kernel/arm/NegroniGPU.h
+@@ -38,6 +38,15 @@
+ };
+ uint32_t NegroniGPUPresentRects(NegroniSurface *s, uint64_t panelPhys, uint32_t pitch, uint32_t rows,
+     const struct NegroniGPURect *rects, uint32_t n);
++
++/*
++ * 0600: negronifb_fit on the GPU. The sw x sh rectangle at (sx, sy) of s scaled (bilinear) onto the whole
++ * panel (pw x rows pixels, pitch bytes per row): one submission of two 2D blits, the scale into a GPU scratch
++ * image of a 64-byte multiple pitch, then the parity copy of negroni_gpu_copy_ib into the panel. Returns the
++ * fence, 0 when it cannot be done (then the caller composes with the CPU). Does not wait.
++ */
++uint32_t NegroniGPUPresentScaled(NegroniSurface *s, uint64_t panelPhys, uint32_t pitch, uint32_t pw, uint32_t rows,
++    uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh);
+ 
+ /* The fence is done (0 is always done). */
+ bool NegroniGPUFenceDone(uint32_t fence);
 diff --git a/iokit/Kernel/arm/NegroniSurface.cpp b/iokit/Kernel/arm/NegroniSurface.cpp
 --- a/iokit/Kernel/arm/NegroniSurface.cpp
 +++ b/iokit/Kernel/arm/NegroniSurface.cpp
