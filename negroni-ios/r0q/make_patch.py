@@ -114,6 +114,64 @@ t = sub(t, '\t\tconst uint8_t *in = (const uint8_t *)args->structureInput;\n'
         '\t\t\tbreak;\n'
         '\t\t}\n'
         '\t\tbzero(rec, sizeof(rec));\n', p)
+# 4b. negronifb_fit=1: the 1125x2436 display scaled onto the whole panel (Galaxy S22 1080x2340: the iPhone 12 mini way)
+#     instead of its centred panel-sized part. Every frame goes through the 0398 CPU composition as a scaled layer.
+t = sub(t, '\tint32_t       fOffX, fOffY;             /* logical origin of the panel */\n',
+        '\tint32_t       fOffX, fOffY;             /* logical origin of the panel */\n'
+        '\tbool          fFit;                     /* 0600: negronifb_fit=1, the display scaled onto the whole panel */\n', p)
+t = sub(t, '\tfOffX = (int32_t)(fLogicalW - fWidth) / 2;\n\tfOffY = (int32_t)(fLogicalH - fHeight) / 2;\n',
+        '\tfOffX = (int32_t)(fLogicalW - fWidth) / 2;\n\tfOffY = (int32_t)(fLogicalH - fHeight) / 2;\n'
+        '\tint fit = 0;\n'
+        '\tPE_parse_boot_argn("negronifb_fit", &fit, sizeof(fit));\n'
+        '\tfFit = fit != 0 && (fLogicalW != fWidth || fLogicalH != fHeight);\n'
+        '\tif (fFit) {\n'
+        '\t\tIOLog("NEGRONI FB: 0600 fit: the %ux%u display scaled onto the whole %ux%u panel (CPU composition)\\n",\n'
+        '\t\t    fLogicalW, fLogicalH, fWidth, fHeight);\n'
+        '\t}\n', p)
+t = sub(t, '\treturn n > 1;\n}\n',
+        '\treturn n > 1 || (fFit && n == 1);    /* 0600: fit scales every frame */\n}\n', p)
+t = sub(t, '\t\tl->px = dx - fOffX;     /* logical (presented) display coordinates -> panel coordinates */\n'
+           '\t\tl->py = dy - fOffY;\n',
+        '\t\tif (fFit) {\n'
+        '\t\t\t/* 0600: display coordinates scaled onto the panel; the layer is then a scaled one (nearest) */\n'
+        '\t\t\tint32_t ex = (int32_t)(((int64_t)(dx + bw) * fWidth) / fLogicalW);\n'
+        '\t\t\tint32_t ey = (int32_t)(((int64_t)(dy + bh) * fHeight) / fLogicalH);\n'
+        '\t\t\tdx = (int32_t)(((int64_t)dx * fWidth) / fLogicalW);\n'
+        '\t\t\tdy = (int32_t)(((int64_t)dy * fHeight) / fLogicalH);\n'
+        '\t\t\tbw = ex > dx ? ex - dx : 1;\n'
+        '\t\t\tbh = ey > dy ? ey - dy : 1;\n'
+        '\t\t\tl->px = dx;\n'
+        '\t\t\tl->py = dy;\n'
+        '\t\t} else {\n'
+        '\t\t\tl->px = dx - fOffX;     /* logical (presented) display coordinates -> panel coordinates */\n'
+        '\t\t\tl->py = dy - fOffY;\n'
+        '\t\t}\n', p)
+files[p] = t
+
+# 4c. HID: with negronifb_fit=1 the touch driver reports display coordinates (no panel offset or clamp)
+p = 'iokit/Kernel/arm/hid/NegroniHID.cpp'
+t = src(p)
+t = sub(t, '\tint fLogicalW, fLogicalH, fOffX, fOffY, fShift;\n',
+        '\tint fLogicalW, fLogicalH, fOffX, fOffY, fShift, fFit;\n', p)
+t = sub(t, '\tfOffY -= fShift;\n',
+        '\tfOffY -= fShift;\n'
+        '\t/* 0600: negronifb_fit=1: the touch driver reports display (1125x2436) coordinates */\n'
+        '\tfFit = 0;\n'
+        '\tPE_parse_boot_argn("negronifb_fit", &fFit, sizeof(fFit));\n', p)
+t = sub(t, '\tx = x < 0 ? 0 : (x > 1079 ? 1079 : x);\n\ty = y < 0 ? 0 : (y > 2411 ? 2411 : y);\n',
+        '\tif (fFit) {\n'
+        '\t\tx = x < 0 ? 0 : (x > fLogicalW - 1 ? fLogicalW - 1 : x);\n'
+        '\t\ty = y < 0 ? 0 : (y > fLogicalH - 1 ? fLogicalH - 1 : y);\n'
+        '\t} else {\n'
+        '\t\tx = x < 0 ? 0 : (x > 1079 ? 1079 : x);\n'
+        '\t\ty = y < 0 ? 0 : (y > 2411 ? 2411 : y);\n'
+        '\t}\n', p)
+t = sub(t, '\tIOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);\n'
+           '\tint ly = y + fOffY;\n'
+           '\tif (fShift && y >= 2412 - 24) {\n',
+        '\tIOFixed nx = (IOFixed)(((int64_t)(x + (fFit ? 0 : fOffX)) << 16) / fLogicalW);\n'
+        '\tint ly = y + (fFit ? 0 : fOffY);\n'
+        '\tif (!fFit && fShift && y >= 2412 - 24) {\n', p)
 files[p] = t
 
 # 5. IOSurface lock result: iOS 18 layout only with negroniarm64e=1 (iOS 18 userland), else the iOS 16 one

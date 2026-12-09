@@ -30,19 +30,23 @@
 #define R0Q_P(n)        ((unsigned)((n) - R0Q_MISO))
 #define R0Q_PANEL_W     1080
 #define R0Q_PANEL_H     2340
-/* NegroniHID maps y as a 1080x2400 panel centered in 2436 rows (offset 18); the framebuffer centers the
- * 2340-row panel (offset 48): shift by the difference so a touch lands on the pixel under the finger. */
-#define R0Q_HID_DY      30
+/* NegroniHID maps y as a 1080x2412 panel centered in 2436 rows (offset 12); the framebuffer centers the
+ * 2340-row panel (offset 48): shift by the difference so a touch lands on the pixel under the finger.
+ * With negronifb_fit=1 the framebuffer scales the 1125x2436 display onto the whole panel and the touch is
+ * reported in display coordinates (NegroniHID takes them as they are). */
+#define R0Q_HID_DY      36
+#define R0Q_LOGICAL_W   1125
+#define R0Q_LOGICAL_H   2436
 #define R0Q_FINGERS     10
 
 extern int negroni_rpmh_r0q_touch_rails(void);  /* negroni_rpmh.c: ldoc8 1.8 V + ldoc11 3.0 V votes */
 
 static struct {
 	volatile uint8_t *p;
-	uint32_t maxx, maxy, flip;
+	uint32_t maxx, maxy, flip, fit;
 	uint32_t active;
 	int x[R0Q_FINGERS], y[R0Q_FINGERS];
-} r0q = { NULL, 4096, 4096, 0, 0, { 0 }, { 0 } };
+} r0q = { NULL, 4096, 4096, 0, 0, 0, { 0 }, { 0 } };
 
 static uint8_t
 r0q_byte(uint8_t out)
@@ -160,8 +164,14 @@ r0q_coordinate(const uint8_t *e, int log)
 	if (r0q.flip & 2) {
 		ay = my - 1 - ay;
 	}
-	int x = (int)((uint64_t)ax * R0Q_PANEL_W / mx);
-	int y = (int)((uint64_t)ay * R0Q_PANEL_H / my) + R0Q_HID_DY;
+	int x, y;
+	if (r0q.fit) {
+		x = (int)((uint64_t)ax * R0Q_LOGICAL_W / mx);
+		y = (int)((uint64_t)ay * R0Q_LOGICAL_H / my);
+	} else {
+		x = (int)((uint64_t)ax * R0Q_PANEL_W / mx);
+		y = (int)((uint64_t)ay * R0Q_PANEL_H / my) + R0Q_HID_DY;
+	}
 	uint32_t bit = 1u << id;
 	if (action == 3) {
 		if (r0q.active & bit) {
@@ -189,6 +199,7 @@ r0q_touch_thread(int log, uint32_t dark_ms)
 	(void)PE_parse_boot_argn("negronitouch_maxx", &r0q.maxx, sizeof(r0q.maxx));
 	(void)PE_parse_boot_argn("negronitouch_maxy", &r0q.maxy, sizeof(r0q.maxy));
 	(void)PE_parse_boot_argn("negronitouch_flip", &r0q.flip, sizeof(r0q.flip));
+	(void)PE_parse_boot_argn("negronifb_fit", &r0q.fit, sizeof(r0q.fit));
 	r0q.maxx = r0q.maxx < 16 ? 4096 : r0q.maxx;
 	r0q.maxy = r0q.maxy < 16 ? 4096 : r0q.maxy;
 
@@ -237,8 +248,8 @@ r0q_touch_thread(int log, uint32_t dark_ms)
 	IOSleep(10);
 	r0q_write(scan, sizeof(scan));
 	IOSleep(20);
-	printf("NEGRONI TOUCH: r0q running, %ux%u -> %ux%u (+%d rows), flip %#x, attn=%d\n",
-	    r0q.maxx, r0q.maxy, R0Q_PANEL_W, R0Q_PANEL_H, R0Q_HID_DY, r0q.flip, r0q_attn());
+	printf("NEGRONI TOUCH: r0q running, %ux%u -> %s, flip %#x, attn=%d\n", r0q.maxx, r0q.maxy,
+	    r0q.fit ? "1125x2436 display (fit)" : "1080x2340 panel (+36 rows)", r0q.flip, r0q_attn());
 
 	unsigned junk = 0;
 	for (;;) {
