@@ -23,6 +23,9 @@ on:
         description: iOSPlus10 Metal/Wi-Fi/Bluetooth series + iOS 18 userland (patches-iosplus10, replaces ios18)
         type: boolean
         default: false
+      runner:
+        description: runner label (macos-15 arm runners can stay queued; macos-15-intel cross-builds the same arm64 kernel)
+        default: macos-15
   push:
     branches: [main]
     paths:
@@ -44,7 +47,7 @@ jobs:
   build:
     # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
     # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-15   # macos-14 runners were retired
+    runs-on: ${{ inputs.runner || 'macos-15' }}   # macos-14 runners were retired
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
