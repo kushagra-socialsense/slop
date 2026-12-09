@@ -65,7 +65,7 @@ index 8a96e97..5cb1a28 100644
  #define EARLY_FB early_fb
  #define EARLY_WIDTH 1080u
 -#define EARLY_HEIGHT 2400u
-+#define EARLY_HEIGHT 2412u
++#define EARLY_HEIGHT 2340u   /* r0q (Galaxy S22): 1080x2340 panel */
  #define EARLY_STRIDE (4320u / 4)
  #define EARLY_SCALE 2u
  #define EARLY_CELL_W (8u * EARLY_SCALE)
@@ -78,7 +78,7 @@ index f5cf649..02f03be 100644
  #if defined(NEGRONI)
  	/* Stage 0: white 64x32 band, no stack or page tables needed. */
 -	MOV64	x0, (0x9c000000 + 2368 * 4320)
-+	MOV64	x0, (0xb8000000 + 2380 * 4320)
++	MOV64	x0, (0xb8000000 + 2308 * 4320)
  	mov		w1, #-1
  	mov		x2, #32
  	mov		x4, #4320
