@@ -173,6 +173,34 @@ diff --git a/bsd/dev/negroni_rpmh.c b/bsd/dev/negroni_rpmh.c
   * 0372: APPS (DRV 2) ACTIVE votes for the USB PHY supply rails, as Linux does: the rpmh-regulator
   * probe sends qcom,init-voltage / qcom,init-mode (HPM) for every rail with qcom,set = 3, and the
   * HS PHY driver enables vdd / vdda18 / vdda33 (live.dts hsphy@88e3000: vdd-supply = pm8350_l5,
+diff --git a/bsd/dev/negroni_sample.c b/bsd/dev/negroni_sample.c
+--- a/bsd/dev/negroni_sample.c
++++ b/bsd/dev/negroni_sample.c
+@@ -70,11 +70,21 @@
+ 	if (negroni_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "negronismp", 90 * hz);
+-	for (int i = 0; i < 40; i++) {
++	/* 0600: negronisample_first / _s (seconds) and _n (samples), for a dense look at a busy thread */
++	int first = 90, every = 120, count = 40;
++	(void)PE_parse_boot_argn("negronisample_first", &first, sizeof(first));
++	(void)PE_parse_boot_argn("negronisample_s", &every, sizeof(every));
++	(void)PE_parse_boot_argn("negronisample_n", &count, sizeof(count));
++	first = first < 1 ? 1 : (first > 3600 ? 3600 : first);
++	every = every < 1 ? 1 : (every > 3600 ? 3600 : every);
++	count = count < 1 ? 1 : (count > 1000 ? 1000 : count);
++	printf("SMP: first sample after %d s, then every %d s, %d samples (negronisample_first/_s/_n)\n", first,
++	    every, count);
++	(void)tsleep(&chan, PZERO, "negronismp", first * hz);
++	for (int i = 0; i < count; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, negroni_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "negronismp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "negronismp", every * hz);
+ 	}
+ }
+ 
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
