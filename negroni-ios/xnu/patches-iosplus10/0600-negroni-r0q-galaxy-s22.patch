@@ -176,15 +176,17 @@ diff --git a/bsd/dev/negroni_rpmh.c b/bsd/dev/negroni_rpmh.c
 diff --git a/bsd/dev/negroni_sample.c b/bsd/dev/negroni_sample.c
 --- a/bsd/dev/negroni_sample.c
 +++ b/bsd/dev/negroni_sample.c
-@@ -19,6 +19,7 @@
+@@ -19,6 +19,9 @@
  #include <kern/task.h>
  #include <kern/thread.h>
  #include <pexpert/pexpert.h>
 +#include <kern/clock.h>
++#include <kern/backtrace.h>
++#include <mach/vm_param.h>
  
  extern task_t proc_task(proc_t);
  extern int hz;
-@@ -70,18 +71,143 @@
+@@ -70,18 +73,281 @@
  	if (negroni_sample_names[0] == '-') {
  		return;
  	}
@@ -222,6 +224,142 @@ diff --git a/bsd/dev/negroni_sample.c b/bsd/dev/negroni_sample.c
 +extern int negroni_fb_power_off(void);
 +
 +static uint64_t nb_t0;
++
++/* 0600 section 12: kernel profiler (negronikprof_hz) */
++extern unsigned int cpu_broadcast_xcall_simple(boolean_t self_xcall, void (*func)(void *), void *parm);
++#define NKP_SLOTS 4096
++#define NKP_DEPTH 6
++#define NKP_PIDS 1024
++struct nkp_slot {
++	uint64_t key;
++	uint32_t count, pid;
++	uintptr_t bt[NKP_DEPTH];
++};
++static struct nkp_slot nkp_tab[NKP_SLOTS];
++static uint32_t nkp_user[NKP_PIDS], nkp_kern[NKP_PIDS];
++static uint32_t nkp_lost, nkp_samples, nkp_rounds;
++static volatile int nkp_on, nkp_running;
++static int nkp_hz;
++static int nkp_dummy;
++
++static void
++nkp_cb(__unused void *arg)
++{
++	uintptr_t bt[NKP_DEPTH] = {};
++	struct backtrace_control ctl = { .btc_flags = BTF_KERN_INTERRUPTED };
++	proc_t pr = current_proc();
++	uint32_t pid = pr != NULL ? (uint32_t)proc_pid(pr) : 0;
++	unsigned int n = backtrace(bt, NKP_DEPTH, &ctl, NULL);
++	__atomic_fetch_add(&nkp_samples, 1, __ATOMIC_RELAXED);
++	if (n == 0) {
++		__atomic_fetch_add(&nkp_user[pid % NKP_PIDS], 1, __ATOMIC_RELAXED);
++		return;
++	}
++	__atomic_fetch_add(&nkp_kern[pid % NKP_PIDS], 1, __ATOMIC_RELAXED);
++	uint64_t h = pid * 0x100000001b3ull;
++	for (unsigned int i = 0; i < 3 && i < n; i++) {
++		h = (h ^ (uint64_t)bt[i]) * 0x9e3779b97f4a7c15ull;
++	}
++	h |= 1;
++	for (uint32_t probe = 0; probe < 64; probe++) {
++		struct nkp_slot *s = &nkp_tab[(h + probe) % NKP_SLOTS];
++		uint64_t k = __atomic_load_n(&s->key, __ATOMIC_ACQUIRE);
++		if (k == 0) {
++			uint64_t zero = 0;
++			if (__atomic_compare_exchange_n(&s->key, &zero, h, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				s->pid = pid;
++				for (unsigned int i = 0; i < NKP_DEPTH; i++) {
++					s->bt[i] = i < n ? bt[i] : 0;
++				}
++				__atomic_fetch_add(&s->count, 1, __ATOMIC_RELAXED);
++				return;
++			}
++			k = zero;
++		}
++		if (k == h) {
++			__atomic_fetch_add(&s->count, 1, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++	__atomic_fetch_add(&nkp_lost, 1, __ATOMIC_RELAXED);
++}
++
++static void
++nkp_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	unsigned int ms = (unsigned int)(1000 / nkp_hz);
++	while (nkp_on) {
++		(void)cpu_broadcast_xcall_simple(FALSE, nkp_cb, &nkp_dummy);
++		nkp_rounds++;
++		IOSleep(ms ? ms : 1);
++	}
++	nkp_running = 0;
++}
++
++static void
++nkp_start(void)
++{
++	thread_t th;
++	nkp_hz = 0;
++	(void)PE_parse_boot_argn("negronikprof_hz", &nkp_hz, sizeof(nkp_hz));
++	if (nkp_hz <= 0) {
++		return;
++	}
++	nkp_hz = nkp_hz > 1000 ? 1000 : nkp_hz;
++	nkp_on = 1;
++	nkp_running = 1;
++	if (kernel_thread_start(nkp_thread, NULL, &th) != KERN_SUCCESS) {
++		nkp_on = nkp_running = 0;
++		return;
++	}
++	thread_deallocate(th);
++	printf("NEGRONI KPROF: on, %d Hz, kernel slide 0x%lx\n", nkp_hz, (unsigned long)vm_kernel_slide);
++}
++
++static void
++nkp_stop_print(void)
++{
++	if (!nkp_on) {
++		return;
++	}
++	nkp_on = 0;
++	for (int i = 0; i < 200 && nkp_running; i++) {
++		IOSleep(10);
++	}
++	IOSleep(50);
++	uint32_t kern_total = 0, user_total = 0;
++	for (int i = 0; i < NKP_PIDS; i++) {
++		kern_total += nkp_kern[i];
++		user_total += nkp_user[i];
++	}
++	printf("NEGRONI KPROF: rounds %u samples %u kernel %u user %u lost %u slide 0x%lx\n", nkp_rounds, nkp_samples,
++	    kern_total, user_total, nkp_lost, (unsigned long)vm_kernel_slide);
++	for (int i = 0; i < NKP_PIDS; i++) {
++		if (nkp_kern[i] + nkp_user[i] >= 20) {
++			printf("NEGRONI KPROF: pid %d kernel %u user %u\n", i, nkp_kern[i], nkp_user[i]);
++		}
++	}
++	for (int line = 0; line < 300; line++) {
++		int best = -1;
++		for (int i = 0; i < NKP_SLOTS; i++) {
++			if (nkp_tab[i].count != 0 && (best < 0 || nkp_tab[i].count > nkp_tab[best].count)) {
++				best = i;
++			}
++		}
++		if (best < 0) {
++			break;
++		}
++		struct nkp_slot *s = &nkp_tab[best];
++		printf("NEGRONI KPROF: n %u pid %u bt 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx\n", s->count, s->pid,
++		    (unsigned long)s->bt[0], (unsigned long)s->bt[1], (unsigned long)s->bt[2],
++		    (unsigned long)s->bt[3], (unsigned long)s->bt[4], (unsigned long)s->bt[5]);
++		s->count = 0;
++		if ((line % 20) == 19) {
++			IOSleep(20);
++		}
++	}
++	printf("NEGRONI KPROF: end\n");
++}
 +
 +static void
 +nb_phase(const char *name)
@@ -263,6 +401,7 @@ diff --git a/bsd/dev/negroni_sample.c b/bsd/dev/negroni_sample.c
 +	    do_reboot ? "recovery" : "nothing (stays up)");
 +	IOSleep((unsigned)(delay_s - 20) * 1000u);
 +	nb_t0 = mach_absolute_time();
++	nkp_start();
 +	if (negroni_fb_power_off()) {
 +		nb_phase("wake (power key)");
 +		negroni_hid_key(0, 1);
@@ -308,6 +447,7 @@ diff --git a/bsd/dev/negroni_sample.c b/bsd/dev/negroni_sample.c
 +	nb_phase("idle");
 +	IOSleep(10000);
 +	nb_phase("end");
++	nkp_stop_print();
 +	if (!do_reboot) {
 +		return;
 +	}
