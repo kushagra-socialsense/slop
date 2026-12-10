@@ -531,7 +531,15 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	uintptr_t     fPixels;          /* kernel mapping of the panel memory (0269: of the buffer present() writes) */
  	IOMemoryMap  *fMap;
  	NegroniSurface *fSurface;         /* the panel memory as an IOSurface */
-@@ -959,6 +962,17 @@
+@@ -649,6 +652,7 @@
+ 	uint32_t      fShiftLogged;
+ 	/* 0267: present before the vsync notification, clock shift inside the copy (work loop only) */
+ 	bool          fNotifyLate;    /* negronifb_notifylate (default 1): notify after the frame is queued */
++	uint32_t      fNotifyTicks;   /* 0600: negronifb_notifyhz: vsync notification every N ticks (1 = all) */
+ 	bool          fClockCopy;     /* negronifb_clockcopy (default 1): the copy writes the strip shifted */
+ 	bool          fGpuBehind;     /* 0389: GPU copy into a back buffer behind newer GPU work (needs 0269 dbuf) */
+ 	uint32_t      fStatBehind;    /* 0389: frames so copied this second (the CPU copy before) */
+@@ -959,6 +963,17 @@
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -549,7 +557,34 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	/* negronifb_shift=N: move the picture N panel pixels down, so the status bar (the clock in
  	 * the top-left ear) clears the punch-hole camera; the bottom rows are cut instead. */
  	int shift = 0;
-@@ -2943,7 +2957,7 @@
+@@ -1013,6 +1028,11 @@
+ 	PE_parse_boot_argn("negronifb_notifylate", &notifyLate, sizeof(notifyLate));
+ 	PE_parse_boot_argn("negronifb_clockcopy", &clockCopy, sizeof(clockCopy));
+ 	fNotifyLate = notifyLate != 0;
++	uint32_t notifyhz = 0;
++	PE_parse_boot_argn("negronifb_notifyhz", &notifyhz, sizeof(notifyhz));
++	fNotifyTicks = (notifyhz == 0 || notifyhz >= 1000000u / NEGRONI_FB_VSYNC_US) ? 1 :
++	    (1000000u / NEGRONI_FB_VSYNC_US) / notifyhz;
++	IOLog("NEGRONI FB: 0600 vsync notification every %u tick(s) (negronifb_notifyhz=%u)\n", fNotifyTicks, notifyhz);
+ 	fClockCopy = clockCopy != 0;
+ 	IOLog("NEGRONI FB: 0267 vsync notification %s, clock shift %s\n",
+ 	    fNotifyLate ? "after the frame is queued (negronifb_notifylate=1)" : "before the copy (negronifb_notifylate=0)",
+@@ -1128,8 +1148,13 @@
+ 	 * the clock shift, so CoreAnimation's 1 ms SwapWait retry ran out and it skipped the heartbeat.
+ 	 */
+ 	bool notifyLate = fb->fNotifyLate && !fb->fPowerOff;
++	/* 0600: negronifb_notifyhz: with the display on, only every fNotifyTicks-th tick is told */
++	bool notifySkip = !fb->fPowerOff && fb->fNotifyTicks > 1 && (count % fb->fNotifyTicks) != 0;
++	if (notifySkip) {
++		notifyLate = false;
++	}
+ 	/* 0382: negronifb_offnotify=0: no vsync notifications once dark (fade step 2 on) */
+-	bool notifyOff = fb->fPowerOff && fb->fFadeStep >= 2 && negroni_fb_offnotify == 0;
++	bool notifyOff = (fb->fPowerOff && fb->fFadeStep >= 2 && negroni_fb_offnotify == 0) || notifySkip;
+ 	for (unsigned int i = 0; !notifyLate && !notifyOff && i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+@@ -2943,7 +2968,7 @@
  		}
  		n++;
  	}
@@ -558,7 +593,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  }
  
  /* 0398: one line per layer configuration the composition cannot take (8 at most) */
-@@ -3168,8 +3182,20 @@
+@@ -3168,8 +3193,20 @@
  		l->sy = (uint32_t)sy;
  		l->layer = layer;
  		l->base = k + s->offset + (uintptr_t)sy * s->bytesPerRow + (uintptr_t)sx * 4;
@@ -581,7 +616,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		l->x0 = l->px < 0 ? 0 : l->px;
  		l->y0 = l->py < 0 ? 0 : l->py;
  		l->x1 = l->px + bw > (int32_t)fWidth ? (int32_t)fWidth : l->px + bw;
-@@ -3329,15 +3355,62 @@
+@@ -3329,15 +3366,62 @@
  	}
  
  	/* 0398: several layers: composed row by row (every panel row written, the clock band shifted on the way) */
@@ -646,7 +681,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		uint32_t id = get32(rec, 0x54 + 4 * layer);
  		const uint8_t *a = rec + 0x64 + 16 * layer;
  		const uint8_t *b = rec + 0xc4 + 16 * layer;
-@@ -4535,8 +4608,15 @@
+@@ -4535,8 +4619,15 @@
  		 * Without this every swap looked empty (mask 0): backboardd presented 5000 frames and the panel stayed black.
  		 */
  		const uint8_t *in = (const uint8_t *)args->structureInput;
@@ -854,7 +889,62 @@ diff --git a/iokit/Kernel/arm/NegroniSurface.cpp b/iokit/Kernel/arm/NegroniSurfa
  #define NEGRONI_SURFACE_MAX_ID            4096
  #define NEGRONI_SURFACE_MAX_DIM           16384
  #define NEGRONI_SURFACE_MAX_ALLOC         (256u << 20)
-@@ -845,6 +847,40 @@
+@@ -112,6 +114,8 @@
+ static uint32_t      negroni_surface_users[NEGRONI_SURFACE_MAX_ID];
+ static uint32_t      negroni_surface_next_id = 1;
+ static uint32_t      negroni_surface_plane_bpr_at = 0x10;   /* patch 0390: see negroni_surface_fill_result */
++static uint32_t      negroni_surface_flat = 0;      /* 0600: negronisurf_flat */
++static uint32_t      negroni_surface_flat_logged;
+ static uint32_t      negroni_surface_creates_logged;
+ static uint64_t      negroni_surface_wired;       /* bytes of buffer surfaces */
+ #define NEGRONI_SURFACE_WIRED_MAX         (1536ull << 20)
+@@ -537,20 +541,34 @@
+ 	s->elementWidth = (uint8_t)negroni_dict_u32(props, "IOSurfaceElementWidth", 1);
+ 	s->elementHeight = (uint8_t)negroni_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->pixelFormat = negroni_dict_u32(props, "IOSurfacePixelFormat", 0);
++	bool flat = negroni_surface_flat != 0 && props->getObject("IOSurfaceAddress") == NULL &&
++	    (s->pixelFormat == 0x62336138u /* b3a8 */ || s->pixelFormat == 0x5f524234u /* _RB4 */);
++	if (flat) {
++		if (negroni_surface_flat_logged++ < 16) {
++			char who[32];
++			proc_selfname(who, sizeof(who));
++			IOLog("NEGRONI SURF: 0600 flat: %s %ux%u fmt 0x%x -> BGRA one plane (negronisurf_flat)\n", who,
++			    s->width, s->height, s->pixelFormat);
++		}
++		s->pixelFormat = 0x42475241u;   /* BGRA */
++		s->bytesPerElement = 4;
++		s->elementWidth = 1;
++		s->elementHeight = 1;
++	}
+ 	s->cacheMode = negroni_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = negroni_dict_u32(props, "IOSurfaceOffset", 0);
+ 	if (s->width > NEGRONI_SURFACE_MAX_DIM || s->height > NEGRONI_SURFACE_MAX_DIM ||
+ 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	s->bytesPerRow = negroni_dict_u32(props, "IOSurfaceBytesPerRow",
++	s->bytesPerRow = flat ? negroni_row_bytes(s->width, 1, 4) : negroni_dict_u32(props, "IOSurfaceBytesPerRow",
+ 	    negroni_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
+ 	if (s->bytesPerRow < (uint64_t)negroni_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * negroni_div_up(s->height, s->elementHeight);
+ 
+-	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	OSArray *planes = flat ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
+ 	s->planeCount = 0;
+ 	if (planes != NULL) {
+ 		uint64_t next = s->offset;
+@@ -646,6 +664,8 @@
+ 	uint32_t planebpr = 1;
+ 	PE_parse_boot_argn("negronisurf_planebpr", &planebpr, sizeof(planebpr));
+ 	negroni_surface_plane_bpr_at = planebpr ? 0x10 : 0x08;
++	PE_parse_boot_argn("negronisurf_flat", &negroni_surface_flat, sizeof(negroni_surface_flat));
++	IOLog("NEGRONI SURF: 0600 b3a8/_RB4 as one-plane BGRA %s (negronisurf_flat)\n", negroni_surface_flat ? "on" : "off");
+ 	IOLog("NEGRONI SURF: plane bytesPerRow at +0x%x of each plane record (%s)\n", negroni_surface_plane_bpr_at,
+ 	    planebpr ? "IOSurface 20H392 layout" : "off: negronisurf_planebpr=0, old 0046 layout");
+ 	negroni_wired_guard_start();     /* 0399 */
+@@ -845,6 +865,40 @@
  negroni_surface_fill_result(NegroniSurface *s, NegroniSurfaceRef *ref, uint8_t *out)
  {
  	bzero(out, NEGRONI_SURFACE_RESULT_SIZE);
