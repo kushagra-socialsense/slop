@@ -901,7 +901,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	} else if (active) {
  		fZCNextValid = true;            /* back to the panel memory: the shown one goes when it is taken */
  		fZCNextID = fPresentedID;
-@@ -4285,8 +4382,25 @@
+@@ -4285,8 +4382,24 @@
  	 * flipped and taken by the engine.
  	 */
  	zeroCopyRetire(false);
@@ -909,8 +909,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
 +		int us = 0;
 +		(void)PE_parse_boot_argn("negronifb_swapwait_us", &us, sizeof(us));
 +		negroni_fb_swapwait_us = us < 0 ? 0 : (us > 50000 ? 50000 : us);
-+		printf("NEGRONI FB: 0600 SwapWait %s %d us (negronifb_swapwait_us)
-+",
++		printf("NEGRONI FB: 0600 SwapWait %s %d us (negronifb_swapwait_us)\n",
 +		    negroni_fb_swapwait_us ? "sleeps for the tick, at most" : "answers at once,", negroni_fb_swapwait_us);
 +	}
  	IOLockLock(fLock);
@@ -927,7 +926,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	IOLockUnlock(fLock);
  	if (fStats) {
  		uint64_t dt = mach_absolute_time() - t0;
-@@ -4535,8 +4649,15 @@
+@@ -4535,8 +4648,15 @@
  		 * Without this every swap looked empty (mask 0): backboardd presented 5000 frames and the panel stayed black.
  		 */
  		const uint8_t *in = (const uint8_t *)args->structureInput;
@@ -944,7 +943,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  			break;
  		}
  		bzero(rec, sizeof(rec));
-@@ -4655,4 +4776,10 @@
+@@ -4655,4 +4775,10 @@
  	}
  	return ret;
  }
