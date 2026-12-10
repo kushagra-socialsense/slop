@@ -569,7 +569,24 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	fClockCopy = clockCopy != 0;
  	IOLog("NEGRONI FB: 0267 vsync notification %s, clock shift %s\n",
  	    fNotifyLate ? "after the frame is queued (negronifb_notifylate=1)" : "before the copy (negronifb_notifylate=0)",
-@@ -1128,8 +1148,13 @@
+@@ -1070,6 +1090,7 @@
+ 	if (carefresh != 0) {
+ 		uint64_t ticks;
+ 		nanoseconds_to_absolutetime((uint64_t)NEGRONI_FB_VSYNC_US * 1000ull, &ticks);
++		ticks *= fNotifyTicks;         /* 0600: one notification interval */
+ 		OSDictionary *refresh = OSDictionary::withCapacity(2);
+ 		OSNumber *step = OSNumber::withNumber(ticks, 64);
+ 		OSNumber *min = OSNumber::withNumber(1ULL, 32);
+@@ -1115,7 +1136,7 @@
+ 	fb->shiftTick();                /* 0256: a clock shift left over from a slow GPU copy */
+ 	fb->dbufTick(true);             /* 0269: a taken flip; the newest finished copy to the pipes */
+ 	uint64_t values[6] = {
+-		(uint32_t)count, (uint32_t)(count >> 32),
++		(uint32_t)(count / fb->fNotifyTicks), (uint32_t)((count / fb->fNotifyTicks) >> 32),        /* 0600 */
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+ 		(uint32_t)fb->fRefreshTicks, (uint32_t)(fb->fRefreshTicks >> 32),     /* 0253: interval (0: off) */
+ 	};
+@@ -1128,8 +1149,13 @@
  	 * the clock shift, so CoreAnimation's 1 ms SwapWait retry ran out and it skipped the heartbeat.
  	 */
  	bool notifyLate = fb->fNotifyLate && !fb->fPowerOff;
@@ -584,7 +601,15 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	for (unsigned int i = 0; !notifyLate && !notifyOff && i < fb->fClients->getCount(); i++) {
  		IOMobileFramebufferUserClient *client =
  		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
-@@ -2943,7 +2968,7 @@
+@@ -1970,6 +1996,7 @@
+ 		fTeLineNs = lineNs;
+ 	}
+ 	if (fRefreshTicks != 0) {
++		ticks *= fNotifyTicks;         /* 0600: one notification interval */
+ 		fRefreshTicks = ticks;
+ 		OSDictionary *refresh = OSDictionary::withCapacity(2);
+ 		OSNumber *step = OSNumber::withNumber(ticks, 64);
+@@ -2943,7 +2970,7 @@
  		}
  		n++;
  	}
@@ -593,7 +618,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  }
  
  /* 0398: one line per layer configuration the composition cannot take (8 at most) */
-@@ -3168,8 +3193,20 @@
+@@ -3168,8 +3195,20 @@
  		l->sy = (uint32_t)sy;
  		l->layer = layer;
  		l->base = k + s->offset + (uintptr_t)sy * s->bytesPerRow + (uintptr_t)sx * 4;
@@ -616,7 +641,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		l->x0 = l->px < 0 ? 0 : l->px;
  		l->y0 = l->py < 0 ? 0 : l->py;
  		l->x1 = l->px + bw > (int32_t)fWidth ? (int32_t)fWidth : l->px + bw;
-@@ -3329,15 +3366,62 @@
+@@ -3329,15 +3368,62 @@
  	}
  
  	/* 0398: several layers: composed row by row (every panel row written, the clock band shifted on the way) */
@@ -681,7 +706,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		uint32_t id = get32(rec, 0x54 + 4 * layer);
  		const uint8_t *a = rec + 0x64 + 16 * layer;
  		const uint8_t *b = rec + 0xc4 + 16 * layer;
-@@ -4535,8 +4619,15 @@
+@@ -4535,8 +4621,15 @@
  		 * Without this every swap looked empty (mask 0): backboardd presented 5000 frames and the panel stayed black.
  		 */
  		const uint8_t *in = (const uint8_t *)args->structureInput;
