@@ -1,0 +1,22 @@
+From: negroni-r0q
+Subject: [PATCH] negroni: a perf thread takes the X2 before the A710s (Galaxy S22 / SM8450)
+
+0395 places a perf thread (base_pri >= negroni_sched_perf_pri, every realtime thread) on the lowest idle
+P core: A710 4-6 first, the X2 (cpu 7) only when all three are busy. On the S22 (boot 25) the A710 domain
+ran at 77-100 % busy while the X2 domain was 1-27 %, with backboardd's render server and SpringBoard's main
+thread on the A710s. Now a perf thread takes the highest idle P core first (bit_first): the X2, then 6, 5, 4.
+Other threads keep the A510-first rule.
+---
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5065,7 +5065,8 @@
+ 	}
+ 	bool want_p = negroni_thread_wants_p(thread);
+ 	cpumap_t pref = want_p ? (map & pmask) : (map & ~pmask);
+-	int cpu = lsb_first(pref ? pref : map);
++	/* 0601: a perf thread takes the highest idle P core first: the X2 (cpu 7) before the A710s (4-6) */
++	int cpu = (want_p && pref) ? bit_first(pref) : lsb_first(pref ? pref : map);
+ 	if (pref && cpu != lsb_first(map)) {
+ 		/* counted only when the old rule (lowest idle CPU) would have chosen another CPU */
+ 		os_atomic_inc(want_p ? &negroni_sched_to_p : &negroni_sched_to_e, relaxed);
