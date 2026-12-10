@@ -176,7 +176,15 @@ diff --git a/bsd/dev/negroni_rpmh.c b/bsd/dev/negroni_rpmh.c
 diff --git a/bsd/dev/negroni_sample.c b/bsd/dev/negroni_sample.c
 --- a/bsd/dev/negroni_sample.c
 +++ b/bsd/dev/negroni_sample.c
-@@ -70,11 +70,21 @@
+@@ -19,6 +19,7 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
+@@ -70,18 +71,143 @@
  	if (negroni_sample_names[0] == '-') {
  		return;
  	}
@@ -197,10 +205,133 @@ diff --git a/bsd/dev/negroni_sample.c b/bsd/dev/negroni_sample.c
  		printf("SMP --- sample %d\n", i);
  		proc_iterate(PROC_ALLPROCLIST, negroni_sample_proc, NULL, NULL, NULL);
 -		(void)tsleep(&chan, PZERO, "negronismp", 120 * hz);
+-	}
 +		(void)tsleep(&chan, PZERO, "negronismp", every * hz);
- 	}
++	}
++}
++
++/* 0600: negronibench (see make_patch.py section 10) */
++struct sync_args;
++extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
++extern void IOSleep(unsigned int milliseconds);
++extern void negroni_hid_touch(int finger, int down, int x, int y);
++extern void negroni_hid_key(int key, int down);
++extern void negroni_bootlog_end(unsigned kind, const char *why);
++extern void negroni_reboot(unsigned reason);
++extern uint64_t negroni_bootlog_boot(void);
++extern int negroni_fb_power_off(void);
++
++static uint64_t nb_t0;
++
++static void
++nb_phase(const char *name)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - nb_t0, &ns);
++	printf("NEGRONI BENCH: phase %s at %llu ms\n", name, ns / 1000000ull);
++}
++
++/* one finger from (x0,y0) to (x1,y1) in ms milliseconds, a move every 8 ms, then up */
++static void
++nb_swipe(int x0, int y0, int x1, int y1, int ms)
++{
++	int steps = ms / 8 < 2 ? 2 : ms / 8;
++	negroni_hid_touch(0, 1, x0, y0);
++	for (int i = 1; i <= steps; i++) {
++		IOSleep(8);
++		negroni_hid_touch(0, 1, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps);
++	}
++	IOSleep(8);
++	negroni_hid_touch(0, 0, x1, y1);
++}
++
++static void
++negroni_bench_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	int want = 0, delay_s = 150, do_reboot = 1;
++	(void)PE_parse_boot_argn("negronibench", &want, sizeof(want));
++	(void)PE_parse_boot_argn("negronibench_wait", &delay_s, sizeof(delay_s));
++	(void)PE_parse_boot_argn("negronibench_reboot", &do_reboot, sizeof(do_reboot));
++	delay_s = delay_s < 30 ? 30 : (delay_s > 1800 ? 1800 : delay_s);
++	IOSleep(20000);                 /* the boot log has its slot by now */
++	uint64_t this_boot = negroni_bootlog_boot();
++	if (this_boot == 0 || this_boot != (uint64_t)want) {
++		printf("NEGRONI BENCH: off (this is boot %llu, negronibench=%d)\n", this_boot, want);
++		return;
++	}
++	printf("NEGRONI BENCH: boot %llu: start in %d s, then restart into %s\n", this_boot, delay_s - 20,
++	    do_reboot ? "recovery" : "nothing (stays up)");
++	IOSleep((unsigned)(delay_s - 20) * 1000u);
++	nb_t0 = mach_absolute_time();
++	if (negroni_fb_power_off()) {
++		nb_phase("wake (power key)");
++		negroni_hid_key(0, 1);
++		IOSleep(120);
++		negroni_hid_key(0, 0);
++		IOSleep(2500);
++	}
++	nb_phase("unlock");
++	nb_swipe(562, 2430, 562, 1300, 250);
++	IOSleep(2500);
++	nb_swipe(562, 2430, 562, 1300, 250);          /* home: a no-op on the home screen */
++	IOSleep(3000);
++	nb_phase("pages");
++	for (int i = 0; i < 10; i++) {
++		nb_swipe(950, 1300, 150, 1300, 200);
++		IOSleep(800);
++		nb_swipe(150, 1300, 950, 1300, 200);
++		IOSleep(800);
++	}
++	nb_phase("today");
++	nb_swipe(150, 1300, 950, 1300, 200);
++	IOSleep(1500);
++	for (int i = 0; i < 4; i++) {
++		nb_swipe(562, 1900, 562, 700, 300);
++		IOSleep(900);
++	}
++	for (int i = 0; i < 4; i++) {
++		nb_swipe(562, 700, 562, 1900, 300);
++		IOSleep(900);
++	}
++	nb_swipe(950, 1300, 150, 1300, 200);
++	IOSleep(1500);
++	nb_phase("spotlight");
++	nb_swipe(562, 900, 562, 1700, 250);
++	IOSleep(2500);
++	nb_swipe(562, 2430, 562, 1300, 250);
++	IOSleep(2000);
++	nb_phase("notification center");
++	nb_swipe(250, 4, 250, 1700, 300);
++	IOSleep(3000);
++	nb_swipe(562, 2430, 562, 1300, 250);
++	IOSleep(2500);
++	nb_phase("idle");
++	IOSleep(10000);
++	nb_phase("end");
++	if (!do_reboot) {
++		return;
++	}
++	printf("NEGRONI BENCH: sync, then restart into recovery\n");
++	(void)sync(NULL, NULL, NULL);
++	IOSleep(3000);
++	(void)sync(NULL, NULL, NULL);
++	IOSleep(1000);
++	negroni_bootlog_end(4, "negronibench: restart into recovery");
++	negroni_reboot(1);
  }
  
+ void
+ negroni_sample_start(void)
+ {
+ 	thread_t thread;
++	int bench = 0;
++	if (PE_parse_boot_argn("negronibench", &bench, sizeof(bench)) && bench > 0 &&
++	    kernel_thread_start(negroni_bench_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (kernel_thread_start(negroni_sample_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
 diff --git a/bsd/dev/negroni_touch.c b/bsd/dev/negroni_touch.c
 --- a/bsd/dev/negroni_touch.c
 +++ b/bsd/dev/negroni_touch.c
@@ -518,6 +649,24 @@ new file mode 100644
 +}
 +
 +#endif /* NEGRONI_R0Q_FTS_H */
+diff --git a/bsd/dev/negroni_ufs.c b/bsd/dev/negroni_ufs.c
+--- a/bsd/dev/negroni_ufs.c
++++ b/bsd/dev/negroni_ufs.c
+@@ -1374,6 +1374,14 @@
+ 	struct nbl_slot hdr;            /* this boot's header (under negroni_ufs_lock) */
+ } nbl;
+ 
++/* 0600: this boot's number in the boot log (0: no boot log), for negronibench (negroni_sample.c) */
++uint64_t negroni_bootlog_boot(void);
++uint64_t
++negroni_bootlog_boot(void)
++{
++	return nbl.ok ? nbl.hdr.boot : 0;
++}
++
+ extern char kernel_uuid_string[];
+ extern const char *negroni_reboot_pon_summary(void);   /* negroni_reboot.c (0367) */
+ extern int kdb_printf(const char *format, ...) __printflike(1, 2);
 diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniFramebuffer.cpp
 --- a/iokit/Kernel/arm/NegroniFramebuffer.cpp
 +++ b/iokit/Kernel/arm/NegroniFramebuffer.cpp
@@ -539,7 +688,16 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	bool          fClockCopy;     /* negronifb_clockcopy (default 1): the copy writes the strip shifted */
  	bool          fGpuBehind;     /* 0389: GPU copy into a back buffer behind newer GPU work (needs 0269 dbuf) */
  	uint32_t      fStatBehind;    /* 0389: frames so copied this second (the CPU copy before) */
-@@ -959,6 +963,17 @@
+@@ -826,6 +830,8 @@
+ 
+ static AppleCLCD *negroni_fb_zc;          /* for the panic hook (negroni_fb_panic) */
+ static AppleCLCD *negroni_fb_main;        /* 0268: for the backlight's wake (negroni_fb_te_check) */
++/* 0600: whether the display is off (RequestPowerChange(0)), for negronibench (negroni_sample.c) */
++extern "C" int negroni_fb_power_off(void);
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+@@ -959,6 +965,17 @@
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -557,7 +715,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	/* negronifb_shift=N: move the picture N panel pixels down, so the status bar (the clock in
  	 * the top-left ear) clears the punch-hole camera; the bottom rows are cut instead. */
  	int shift = 0;
-@@ -1013,6 +1028,11 @@
+@@ -1013,6 +1030,11 @@
  	PE_parse_boot_argn("negronifb_notifylate", &notifyLate, sizeof(notifyLate));
  	PE_parse_boot_argn("negronifb_clockcopy", &clockCopy, sizeof(clockCopy));
  	fNotifyLate = notifyLate != 0;
@@ -569,7 +727,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	fClockCopy = clockCopy != 0;
  	IOLog("NEGRONI FB: 0267 vsync notification %s, clock shift %s\n",
  	    fNotifyLate ? "after the frame is queued (negronifb_notifylate=1)" : "before the copy (negronifb_notifylate=0)",
-@@ -1070,6 +1090,7 @@
+@@ -1070,6 +1092,7 @@
  	if (carefresh != 0) {
  		uint64_t ticks;
  		nanoseconds_to_absolutetime((uint64_t)NEGRONI_FB_VSYNC_US * 1000ull, &ticks);
@@ -577,7 +735,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		OSDictionary *refresh = OSDictionary::withCapacity(2);
  		OSNumber *step = OSNumber::withNumber(ticks, 64);
  		OSNumber *min = OSNumber::withNumber(1ULL, 32);
-@@ -1115,7 +1136,7 @@
+@@ -1115,7 +1138,7 @@
  	fb->shiftTick();                /* 0256: a clock shift left over from a slow GPU copy */
  	fb->dbufTick(true);             /* 0269: a taken flip; the newest finished copy to the pipes */
  	uint64_t values[6] = {
@@ -586,7 +744,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		(uint32_t)now, (uint32_t)(now >> 32),
  		(uint32_t)fb->fRefreshTicks, (uint32_t)(fb->fRefreshTicks >> 32),     /* 0253: interval (0: off) */
  	};
-@@ -1128,8 +1149,13 @@
+@@ -1128,8 +1151,13 @@
  	 * the clock shift, so CoreAnimation's 1 ms SwapWait retry ran out and it skipped the heartbeat.
  	 */
  	bool notifyLate = fb->fNotifyLate && !fb->fPowerOff;
@@ -601,7 +759,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  	for (unsigned int i = 0; !notifyLate && !notifyOff && i < fb->fClients->getCount(); i++) {
  		IOMobileFramebufferUserClient *client =
  		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
-@@ -1970,6 +1996,7 @@
+@@ -1970,6 +1998,7 @@
  		fTeLineNs = lineNs;
  	}
  	if (fRefreshTicks != 0) {
@@ -609,7 +767,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		fRefreshTicks = ticks;
  		OSDictionary *refresh = OSDictionary::withCapacity(2);
  		OSNumber *step = OSNumber::withNumber(ticks, 64);
-@@ -2943,7 +2970,7 @@
+@@ -2943,7 +2972,7 @@
  		}
  		n++;
  	}
@@ -618,7 +776,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  }
  
  /* 0398: one line per layer configuration the composition cannot take (8 at most) */
-@@ -3168,8 +3195,20 @@
+@@ -3168,8 +3197,20 @@
  		l->sy = (uint32_t)sy;
  		l->layer = layer;
  		l->base = k + s->offset + (uintptr_t)sy * s->bytesPerRow + (uintptr_t)sx * 4;
@@ -641,7 +799,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		l->x0 = l->px < 0 ? 0 : l->px;
  		l->y0 = l->py < 0 ? 0 : l->py;
  		l->x1 = l->px + bw > (int32_t)fWidth ? (int32_t)fWidth : l->px + bw;
-@@ -3329,15 +3368,62 @@
+@@ -3329,15 +3370,62 @@
  	}
  
  	/* 0398: several layers: composed row by row (every panel row written, the clock band shifted on the way) */
@@ -706,7 +864,7 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  		uint32_t id = get32(rec, 0x54 + 4 * layer);
  		const uint8_t *a = rec + 0x64 + 16 * layer;
  		const uint8_t *b = rec + 0xc4 + 16 * layer;
-@@ -4535,8 +4621,15 @@
+@@ -4535,8 +4623,15 @@
  		 * Without this every swap looked empty (mask 0): backboardd presented 5000 frames and the panel stayed black.
  		 */
  		const uint8_t *in = (const uint8_t *)args->structureInput;
@@ -723,6 +881,17 @@ diff --git a/iokit/Kernel/arm/NegroniFramebuffer.cpp b/iokit/Kernel/arm/NegroniF
  			break;
  		}
  		bzero(rec, sizeof(rec));
+@@ -4655,4 +4750,10 @@
+ 	}
+ 	return ret;
+ }
++
++extern "C" int
++negroni_fb_power_off(void)
++{
++	return negroni_fb_main != NULL && negroni_fb_main->fPowerOff;
++}
+ #endif /* NEGRONI */
 diff --git a/iokit/Kernel/arm/NegroniGPU.cpp b/iokit/Kernel/arm/NegroniGPU.cpp
 --- a/iokit/Kernel/arm/NegroniGPU.cpp
 +++ b/iokit/Kernel/arm/NegroniGPU.cpp
