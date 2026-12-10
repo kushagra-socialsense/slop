@@ -1,0 +1,32 @@
+From: negroni-r0q
+Subject: [PATCH] 0602: no SHA-256 kmsg signatures on arm64 without ptrauth
+
+Boot 31 (S22 kernel profiler): ccsha256_ltc_compress under ikm_sign / ikm_validate_sig was 12.5 % of the
+busy kernel time. x86_64 already uses the stub; arm64 (no ptrauth) now does too.
+---
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -539,7 +539,12 @@
+ 	return *scratchp;
+ }
+ 
+-#elif defined(CRYPTO_SHA2) && !defined(__x86_64__)
++/*
++ * 0602 (negroni r0q): arm64 kernels without pointer authentication take the stub below too. The
++ * SHA-256 path runs corecrypto's C code (ccsha256_ltc) on every message: boot 31 (S22, kernel
++ * profiler) had it at 12.5 % of the busy kernel time, most of it in backboardd and SpringBoard.
++ */
++#elif defined(CRYPTO_SHA2) && !defined(__x86_64__) && !defined(__arm64__)
+ 
+ typedef SHA256_CTX ikm_sig_scratch_t;
+ 
+@@ -580,7 +585,7 @@
+ }
+ 
+ #else
+-/* Stubbed out implementation (for __x86_64__ for now) */
++/* Stubbed out implementation (for __x86_64__ for now; 0602: and arm64 without ptrauth) */
+ 
+ typedef uintptr_t ikm_sig_scratch_t;
+ 
